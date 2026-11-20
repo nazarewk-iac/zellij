@@ -461,9 +461,19 @@ fn web_client_values(
         mac_option_is_meta,
         base_url,
         font_size,
+        mobile_font_size,
+        mobile_font_device_px,
     } = web_client;
     values.insert(SettingKey::WebClientFont, Some(font.clone()));
     values.insert(SettingKey::WebClientFontSize, display_text(font_size));
+    values.insert(
+        SettingKey::WebClientMobileFontSize,
+        display_text(mobile_font_size),
+    );
+    values.insert(
+        SettingKey::WebClientMobileFontDevicePx,
+        display_text(mobile_font_device_px),
+    );
     values.insert(
         SettingKey::WebClientCursorBlink,
         Some(cursor_blink.to_string()),
@@ -1091,6 +1101,12 @@ pub fn copy_setting(target: &mut Config, source: &Config, key: SettingKey) {
         ),
         SettingKey::WebClientFont => web.font = from_web.font.clone(),
         SettingKey::WebClientFontSize => web.font_size = from_web.font_size,
+        SettingKey::WebClientMobileFontSize => {
+            web.mobile_font_size = from_web.mobile_font_size
+        }
+        SettingKey::WebClientMobileFontDevicePx => {
+            web.mobile_font_device_px = from_web.mobile_font_device_px
+        }
         SettingKey::WebClientCursorBlink => web.cursor_blink = from_web.cursor_blink,
         SettingKey::WebClientCursorStyle => web.cursor_style = from_web.cursor_style.clone(),
         SettingKey::WebClientCursorInactiveStyle => {

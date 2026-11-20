@@ -261,6 +261,8 @@ pub(crate) fn every_setting_set() -> Config {
             mac_option_is_meta: false,
             base_url: Some("/zellij".to_owned()),
             font_size: Some(14),
+            mobile_font_size: Some(8),
+            mobile_font_device_px: Some(24),
         },
         terminal: every_window_setting_set(),
         attention: crate::input::attention::AttentionConfig {

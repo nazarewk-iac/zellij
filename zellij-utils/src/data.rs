@@ -5626,6 +5626,8 @@ setting_keys! {
     FrameFloatingBorderRoundedCorners => (PaneFrames, "floating_border_rounded_corners", false, Flag),
     WebClientFont => (WebClient, "font", true, Text),
     WebClientFontSize => (WebClient, "font_size", true, Number),
+    WebClientMobileFontSize => (WebClient, "mobile_font_size", true, Number),
+    WebClientMobileFontDevicePx => (WebClient, "mobile_font_device_px", true, Number),
     WebClientCursorBlink => (WebClient, "cursor_blink", true, Flag),
     WebClientCursorStyle => (WebClient, "cursor_style", true, Text),
     WebClientCursorInactiveStyle => (WebClient, "cursor_inactive_style", true, Text),
