@@ -1,5 +1,6 @@
 import { isMobileViewport, getBaseUrl } from "./utils.js";
 import { clampFontSize, storeFontSize } from "./terminal.js";
+import { ctrlByte, mergeChar, legacyModifierParam } from "./keyboard.js";
 
 const DARK_PALETTE = {
     "--zj-green": "#A3BD8D",
@@ -43,6 +44,7 @@ const state = {
     data: emptyMobileState(),
     dataReceivedAt: 0,
 };
+window.__zjMobileState = state;
 
 let ctx = null;
 let els = null;
@@ -904,19 +906,6 @@ function modifierParam(armed, shift) {
     return m;
 }
 
-function ctrlByte(ch) {
-    const c = ch.charCodeAt(0);
-    if (ch === "@" || ch === " ") return "\x00";
-    if (ch >= "a" && ch <= "z") return String.fromCharCode(c - 0x60);
-    if (ch >= "A" && ch <= "Z") return String.fromCharCode(c - 0x40);
-    if (ch === "[") return "\x1b";
-    if (ch === "\\") return "\x1c";
-    if (ch === "]") return "\x1d";
-    if (ch === "^") return "\x1e";
-    if (ch === "_" || ch === "?") return "\x1f";
-    return ch;
-}
-
 function serializeKey(key, armed) {
     const modified = armed.ctrl || armed.alt;
     const arrowLetter = { left: "D", down: "B", up: "A", right: "C" };
@@ -939,17 +928,6 @@ function serializeKey(key, armed) {
     return "";
 }
 
-function mergeChar(ch, armed) {
-    let body = ch;
-    if (armed.ctrl) {
-        body = ctrlByte(ch);
-    }
-    if (armed.alt) {
-        body = "\x1b" + body;
-    }
-    return body;
-}
-
 function installKeyMergeHook() {
     window.__zjMobileMergeKey = (payload) => {
         if (!state.active) {
@@ -958,7 +936,21 @@ function installKeyMergeHook() {
         if (!state.armed.ctrl && !state.armed.alt) {
             return payload;
         }
-        if (typeof payload !== "string" || payload.length !== 1) {
+        if (typeof payload !== "string" || payload.length === 0) {
+            return payload;
+        }
+        if (payload.length > 1) {
+            const csi = payload.match(/^\x1b\[([0-9]+)?(?:;[0-9]+)?([~A-Za-z])$/);
+            if (csi) {
+                const m = legacyModifierParam(null, state.armed);
+                state.armed.ctrl = false;
+                state.armed.alt = false;
+                renderModifierBar();
+                if (csi[2] === "~") {
+                    return `\x1b[${csi[1] || "1"};${m}~`;
+                }
+                return `\x1b[1;${m}${csi[2]}`;
+            }
             return payload;
         }
         const code = payload.charCodeAt(0);

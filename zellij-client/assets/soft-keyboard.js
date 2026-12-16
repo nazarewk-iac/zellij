@@ -1,3 +1,5 @@
+import { serializeModifiedKey } from "./keyboard.js";
+
 export function isCoarsePointerDevice() {
     if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) {
         return true;
@@ -166,8 +168,15 @@ export function installSoftKeyboardCapture(term, sendFunction) {
     };
 
     let lastText = BASELINE;
+    let swallowInputUntil = 0;
 
     div.addEventListener("input", (ev) => {
+        if (performance.now() < swallowInputUntil) {
+            div.value = BASELINE;
+            lastText = BASELINE;
+            setCaretToMiddle();
+            return;
+        }
         const current = div.value;
         if (current === lastText) {
             return;
@@ -252,6 +261,25 @@ export function installSoftKeyboardCapture(term, sendFunction) {
     };
 
     div.addEventListener("keydown", (ev) => {
+        // Sticky-armed modbar modifiers are invisible to the xterm path (they are
+        // not event flags), so combine them here. Real event modifiers keep going
+        // through forwardToXterm untouched — xterm encodes those correctly.
+        const armed = (window.__zjMobileState && window.__zjMobileState.armed) || { ctrl: false, alt: false };
+        if ((armed.ctrl || armed.alt) && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+            const legacy = serializeModifiedKey(ev, armed);
+            if (legacy !== null) {
+                ev.preventDefault();
+                swallowInputUntil = performance.now() + 200;
+                armed.ctrl = false;
+                armed.alt = false;
+                if (typeof renderModifierBar === "function") renderModifierBar();
+                state.sendFn(legacy);
+                div.value = BASELINE;
+                lastText = BASELINE;
+                setCaretToMiddle();
+                return;
+            }
+        }
         if (isKeyForXterm(ev) && forwardToXterm(ev)) {
             return;
         }
