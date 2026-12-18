@@ -172,6 +172,37 @@ fn forwarding_window_accumulates_and_barrier_closes() {
 }
 
 #[test]
+fn fragmented_256_color_response_batch_is_collected_through_one_barrier() {
+    let mut parser = StdinAnsiParser::new();
+    parser.open_forward(77);
+    let mut expected = Vec::new();
+    let mut chunk = Vec::new();
+    for index in 0..=255u16 {
+        let reply = format!("\x1b]4;{};rgb:0000/0000/{:04x}\x1b\\", index, index);
+        expected.extend_from_slice(reply.as_bytes());
+        chunk.extend_from_slice(reply.as_bytes());
+    }
+    for part in chunk.chunks(37) {
+        let out = parser.feed(part);
+        assert!(
+            out.completed_forward.is_none(),
+            "the barrier has not arrived yet"
+        );
+        assert!(
+            out.residue.is_empty(),
+            "host replies must not leak into keyboard residue"
+        );
+    }
+    let out = parser.feed(b"\x1b[?62;22c");
+    let (token, reply_bytes) = out
+        .completed_forward
+        .expect("one barrier must close the whole palette batch");
+    assert_eq!(token, 77);
+    assert_eq!(reply_bytes, expected);
+    assert!(parser.active_forward_token().is_none());
+}
+
+#[test]
 fn unsolicited_osc_between_forwarded_query_and_barrier() {
     // Scenario: host emits a stray OSC 10 between the app's OSC 11 query
     // and the barrier. Both replies should end up in the forwarded

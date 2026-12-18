@@ -10216,6 +10216,35 @@ fn empty_reply_falls_back_to_cached_palette_register() {
 }
 
 #[test]
+fn palette_register_batch_serializes_and_synthesizes_all_cached_replies() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+    let pane = PaneId::Terminal(1);
+    screen.update_terminal_color_registers(vec![
+        (0, "rgb:0000/0000/0000".to_string()),
+        (1, "rgb:1111/1111/1111".to_string()),
+    ]);
+    let query = HostQuery::PaletteRegisters {
+        registers: vec![(0, OscTerminator::St), (1, OscTerminator::Bel)],
+    };
+    let token = screen.forward_host_query(pane, query.clone());
+    let forwards = capture.drain_forward_queries();
+    assert_eq!(
+        forwards,
+        vec![(token, b"\x1b]4;0;?\x1b\\\x1b]4;1;?\x07".to_vec())]
+    );
+
+    screen
+        .handle_forwarded_reply_from_host(token, Vec::new())
+        .expect("ok");
+    let writes = capture.drain_pty_writes();
+    assert_eq!(
+        std::str::from_utf8(&writes[0].0).unwrap(),
+        "\u{1b}]4;0;rgb:0000/0000/0000\u{1b}\\\u{1b}]4;1;rgb:1111/1111/1111\u{7}",
+    );
+}
+
+#[test]
 fn empty_reply_with_no_cache_writes_empty() {
     // No background override, no palette, no pixel dims: synthesis
     // returns empty and the pane receives an empty write — the app
@@ -11110,6 +11139,217 @@ fn pane_forward_in_vte_stops_processing_with_remainder_queued() {
         buffered,
         b"after".to_vec(),
         "bytes after the forward must remain queued, not rendered"
+    );
+}
+
+fn drive_pane_forward_cycles(pane: &mut TerminalPane, input: Vec<u8>) -> Vec<HostQuery> {
+    let mut queries = Vec::new();
+    let mut pending = input;
+    loop {
+        pane.handle_pty_bytes(pending);
+        let mut forwarded = pane.drain_forwarded_queries();
+        if forwarded.is_empty() {
+            break;
+        }
+        queries.append(&mut forwarded);
+        pane.arm_forward_pause();
+        pane.clear_forward_pause();
+        pending = pane.drain_pending_pty_input();
+        if pending.is_empty() {
+            break;
+        }
+    }
+    queries
+}
+
+fn palette_query_bytes(index: u8, terminator: &[u8]) -> Vec<u8> {
+    let mut out = format!("\x1b]4;{};?", index).into_bytes();
+    out.extend_from_slice(terminator);
+    out
+}
+
+#[test]
+fn full_palette_refresh_is_batched_into_three_host_exchanges() {
+    let mut pane = new_terminal_pane_for_pause_test(1);
+    let mut input = Vec::new();
+    input.extend_from_slice(b"\x1b]10;?\x07");
+    input.extend_from_slice(b"\x1b]11;?\x07");
+    for index in 0..=255u8 {
+        input.extend_from_slice(&palette_query_bytes(index, b"\x1b\\"));
+    }
+    input.extend_from_slice(b"frame");
+
+    let queries = drive_pane_forward_cycles(&mut pane, input);
+    assert_eq!(
+        queries.len(),
+        3,
+        "OSC 10, OSC 11 and one 256-color batch should be three host exchanges"
+    );
+    assert_eq!(
+        queries[0],
+        HostQuery::DefaultForeground {
+            terminator: OscTerminator::Bel,
+        }
+    );
+    assert_eq!(
+        queries[1],
+        HostQuery::DefaultBackground {
+            terminator: OscTerminator::Bel,
+        }
+    );
+    match &queries[2] {
+        HostQuery::PaletteRegisters { registers } => {
+            assert_eq!(registers.len(), 256);
+            assert_eq!(registers.first(), Some(&(0, OscTerminator::St)));
+            assert_eq!(registers.last(), Some(&(255, OscTerminator::St)));
+        },
+        other => panic!("expected one palette batch, got {:?}", other),
+    }
+    assert!(
+        pane.drain_pending_pty_input().is_empty(),
+        "the trailing frame must be processed after the batch"
+    );
+}
+
+#[test]
+fn palette_batch_stops_at_text_and_preserves_order() {
+    let mut pane = new_terminal_pane_for_pause_test(1);
+    let mut input = Vec::new();
+    input.extend_from_slice(&palette_query_bytes(0, b"\x1b\\"));
+    input.extend_from_slice(&palette_query_bytes(1, b"\x1b\\"));
+    input.extend_from_slice(b"text");
+    input.extend_from_slice(&palette_query_bytes(2, b"\x1b\\"));
+    input.extend_from_slice(&palette_query_bytes(3, b"\x1b\\"));
+
+    let queries = drive_pane_forward_cycles(&mut pane, input);
+    assert_eq!(queries.len(), 2);
+    assert_eq!(
+        queries[0],
+        HostQuery::PaletteRegisters {
+            registers: vec![(0, OscTerminator::St), (1, OscTerminator::St)],
+        }
+    );
+    assert_eq!(
+        queries[1],
+        HostQuery::PaletteRegisters {
+            registers: vec![(2, OscTerminator::St), (3, OscTerminator::St)],
+        }
+    );
+}
+
+#[test]
+fn palette_batch_stops_at_setter_and_other_queries() {
+    let mut pane = new_terminal_pane_for_pause_test(1);
+    let mut input = Vec::new();
+    input.extend_from_slice(&palette_query_bytes(0, b"\x1b\\"));
+    input.extend_from_slice(&palette_query_bytes(1, b"\x1b\\"));
+    input.extend_from_slice(b"\x1b]4;0;rgb:1111/2222/3333\x1b\\");
+    input.extend_from_slice(&palette_query_bytes(2, b"\x1b\\"));
+    input.extend_from_slice(&palette_query_bytes(3, b"\x1b\\"));
+    input.extend_from_slice(b"\x1b]10;?\x07");
+    input.extend_from_slice(&palette_query_bytes(4, b"\x1b\\"));
+    input.extend_from_slice(&palette_query_bytes(5, b"\x1b\\"));
+
+    let queries = drive_pane_forward_cycles(&mut pane, input);
+    assert_eq!(queries.len(), 4);
+    assert_eq!(
+        queries[0],
+        HostQuery::PaletteRegisters {
+            registers: vec![(0, OscTerminator::St), (1, OscTerminator::St)],
+        }
+    );
+    assert_eq!(
+        queries[1],
+        HostQuery::PaletteRegisters {
+            registers: vec![(2, OscTerminator::St), (3, OscTerminator::St)],
+        }
+    );
+    assert_eq!(
+        queries[2],
+        HostQuery::DefaultForeground {
+            terminator: OscTerminator::Bel,
+        }
+    );
+    assert_eq!(
+        queries[3],
+        HostQuery::PaletteRegisters {
+            registers: vec![(4, OscTerminator::St), (5, OscTerminator::St)],
+        }
+    );
+}
+
+#[test]
+fn palette_batch_is_bounded_at_256_and_keeps_remainder() {
+    let mut pane = new_terminal_pane_for_pause_test(1);
+    let mut input = Vec::new();
+    for index in 0..=255u8 {
+        input.extend_from_slice(&palette_query_bytes(index, b"\x1b\\"));
+    }
+    input.extend_from_slice(&palette_query_bytes(0, b"\x1b\\"));
+
+    let queries = drive_pane_forward_cycles(&mut pane, input);
+    assert_eq!(queries.len(), 2);
+    match &queries[0] {
+        HostQuery::PaletteRegisters { registers } => {
+            assert_eq!(registers.len(), 256);
+            assert_eq!(registers[0], (0, OscTerminator::St));
+            assert_eq!(registers[255], (255, OscTerminator::St));
+        },
+        other => panic!("expected bounded palette batch, got {:?}", other),
+    }
+    assert_eq!(
+        queries[1],
+        HostQuery::PaletteRegister {
+            index: 0,
+            terminator: OscTerminator::St,
+        }
+    );
+}
+
+#[test]
+fn incomplete_palette_query_stops_batch_and_is_preserved() {
+    let mut pane = new_terminal_pane_for_pause_test(1);
+    let mut input = Vec::new();
+    input.extend_from_slice(&palette_query_bytes(0, b"\x1b\\"));
+    input.extend_from_slice(b"\x1b]4;1;?\x1b");
+
+    pane.handle_pty_bytes(input);
+    let queries = pane.drain_forwarded_queries();
+    assert_eq!(
+        queries,
+        vec![HostQuery::PaletteRegister {
+            index: 0,
+            terminator: OscTerminator::St,
+        }]
+    );
+    assert_eq!(
+        pane.drain_pending_pty_input(),
+        b"\x1b]4;1;?\x1b".to_vec(),
+        "an incomplete palette query must remain buffered"
+    );
+}
+
+#[test]
+fn palette_batch_stops_before_kitty_graphics_sequence() {
+    let mut pane = new_terminal_pane_for_pause_test(1);
+    let mut input = Vec::new();
+    input.extend_from_slice(&palette_query_bytes(0, b"\x1b\\"));
+    input.extend_from_slice(&palette_query_bytes(1, b"\x1b\\"));
+    input.extend_from_slice(b"\x1b_Gi=1,a=q;AAAA\x1b\\");
+    input.extend_from_slice(&palette_query_bytes(2, b"\x1b\\"));
+    input.extend_from_slice(&palette_query_bytes(3, b"\x1b\\"));
+
+    let queries = drive_pane_forward_cycles(&mut pane, input);
+    assert_eq!(
+        queries,
+        vec![
+            HostQuery::PaletteRegisters {
+                registers: vec![(0, OscTerminator::St), (1, OscTerminator::St)],
+            },
+            HostQuery::PaletteRegisters {
+                registers: vec![(2, OscTerminator::St), (3, OscTerminator::St)],
+            },
+        ]
     );
 }
 

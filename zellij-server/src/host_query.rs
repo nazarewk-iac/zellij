@@ -56,6 +56,8 @@ pub enum HostQuery {
         index: u8,
         terminator: OscTerminator,
     },
+    /// Consecutive palette queries share one host round trip and DA barrier.
+    PaletteRegisters { registers: Vec<(u8, OscTerminator)> },
     ClipboardContent {
         selection: char,
         terminator: OscTerminator,
@@ -94,6 +96,12 @@ impl HostQuery {
                 v.extend_from_slice(terminator.as_bytes());
                 v
             },
+            HostQuery::PaletteRegisters { registers } => registers
+                .iter()
+                .flat_map(|&(index, terminator)| {
+                    HostQuery::PaletteRegister { index, terminator }.to_query_bytes()
+                })
+                .collect(),
             HostQuery::ClipboardContent {
                 selection,
                 terminator,
@@ -190,6 +198,15 @@ mod tests {
             .to_query_bytes(),
             b"\x1b]4;255;?\x1b\\",
         );
+    }
+
+    #[test]
+    fn palette_registers_serialize_consecutively() {
+        let query = HostQuery::PaletteRegisters {
+            registers: vec![(0, OscTerminator::St), (255, OscTerminator::Bel)],
+        };
+        assert_eq!(query.to_query_bytes(), b"\x1b]4;0;?\x1b\\\x1b]4;255;?\x07",);
+        assert!(query.empty_reply_bytes().is_empty());
     }
 
     #[test]

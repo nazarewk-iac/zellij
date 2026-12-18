@@ -1,3 +1,4 @@
+use crate::host_query::HostQuery;
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::panes::kitty_graphics::{
     InterceptorResult, KittyApcInterceptor, KittyHostSupport, KittyImageStore,
@@ -40,6 +41,7 @@ use zellij_utils::{
 use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame};
 
 pub const SELECTION_SCROLL_INTERVAL_MS: u64 = 10;
+const MAX_PALETTE_QUERY_BATCH: usize = 256;
 
 // Some keys in different formats but are used in the code
 const LEFT_ARROW: &[u8] = &[27, 91, 68];
@@ -258,6 +260,7 @@ impl Pane for TerminalPane {
             let consumed = self.vte_parser.feed_until_paused(&mut self.grid, head);
             if consumed < head.len() {
                 self.pending_pty_input.extend(&bytes[consumed..]);
+                self.batch_pending_palette_queries(bytes[..consumed].last().copied());
             } else if ends_in_escape {
                 self.held_escape = true;
             }
@@ -301,6 +304,9 @@ impl Pane for TerminalPane {
                                 self.pending_pty_input.extend(&forwarded[consumed..]);
                                 self.pending_pty_input.extend(&bytes[index - 1..]);
                                 self.kitty_interceptor.reset();
+                                self.batch_pending_palette_queries(
+                                    forwarded[..consumed].last().copied(),
+                                );
                                 return;
                             }
                             forwarded.clear();
@@ -319,6 +325,9 @@ impl Pane for TerminalPane {
                             self.pending_pty_input.extend(&cmd);
                             self.pending_pty_input.extend(b"\x1b\\");
                             self.pending_pty_input.extend(&bytes[index..]);
+                            self.batch_pending_palette_queries(
+                                forwarded[..consumed].last().copied(),
+                            );
                             return;
                         }
                         forwarded.clear();
@@ -339,6 +348,7 @@ impl Pane for TerminalPane {
             .feed_until_paused(&mut self.grid, &forwarded);
         if consumed < forwarded.len() {
             self.pending_pty_input.extend(&forwarded[consumed..]);
+            self.batch_pending_palette_queries(forwarded[..consumed].last().copied());
         }
     }
     fn cursor_coordinates(&self, client_id: Option<ClientId>) -> Option<(usize, usize, bool)> {
@@ -870,7 +880,23 @@ impl Pane for TerminalPane {
     }
 
     fn drain_forwarded_queries(&mut self) -> Vec<crate::host_query::HostQuery> {
-        self.grid.pending_forwarded_queries.drain(..).collect()
+        let queries: Vec<_> = self.grid.pending_forwarded_queries.drain(..).collect();
+        if queries.len() > 1
+            && queries
+                .iter()
+                .all(|query| matches!(query, HostQuery::PaletteRegister { .. }))
+        {
+            let registers = queries
+                .into_iter()
+                .map(|query| match query {
+                    HostQuery::PaletteRegister { index, terminator } => (index, terminator),
+                    _ => unreachable!(),
+                })
+                .collect();
+            vec![HostQuery::PaletteRegisters { registers }]
+        } else {
+            queries
+        }
     }
 
     fn drain_nested_session_messages(&mut self) -> Vec<NestedSessionMessage> {
@@ -1575,7 +1601,59 @@ impl Pane for TerminalPane {
     }
 }
 
+fn palette_query_prefix_len(bytes: &[u8]) -> Option<usize> {
+    let params = bytes.strip_prefix(b"\x1b]4;")?;
+    let digits = params
+        .iter()
+        .take(3)
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    std::str::from_utf8(&params[..digits])
+        .ok()?
+        .parse::<u8>()
+        .ok()?;
+    let suffix = &params[digits..];
+    let suffix_len = if suffix.starts_with(b";?\x07") {
+        3
+    } else if suffix.starts_with(b";?\x1b\\") {
+        4
+    } else {
+        return None;
+    };
+    Some(4 + digits + suffix_len)
+}
+
 impl TerminalPane {
+    fn batch_pending_palette_queries(&mut self, last_parsed_byte: Option<u8>) {
+        if !matches!(
+            self.grid.pending_forwarded_queries.first(),
+            Some(HostQuery::PaletteRegister { .. })
+        ) {
+            return;
+        }
+
+        let bytes = self.pending_pty_input.make_contiguous();
+        let mut consumed = 0;
+        // VTE dispatches an ST-terminated OSC at ESC, leaving the final backslash.
+        if last_parsed_byte == Some(0x1b) && bytes.first() == Some(&b'\\') {
+            self.vte_parser
+                .feed(&mut self.grid, &bytes[consumed..consumed + 1]);
+            consumed += 1;
+        }
+
+        // Only look ahead through complete palette getters. In particular, a setter
+        // or a locally answered query must not overtake the outstanding host reply.
+        while self.grid.pending_forwarded_queries.len() < MAX_PALETTE_QUERY_BATCH {
+            let Some(len) = palette_query_prefix_len(&bytes[consumed..]) else {
+                break;
+            };
+            self.vte_parser
+                .feed(&mut self.grid, &bytes[consumed..consumed + len]);
+            consumed += len;
+        }
+        self.pending_pty_input.drain(..consumed);
+    }
+
     fn title_with_bell_indicator(&self, title: String) -> String {
         if self.has_bell_notification && !self.attention_markers_enabled {
             format!("{} [!]", title)
