@@ -13256,6 +13256,100 @@ fn attaching_web_client_lands_on_the_first_tab() {
 }
 
 #[test]
+fn reconnecting_web_client_returns_to_its_remembered_tab_and_pane() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_non_mirrored_screen(size);
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    add_second_pane_to_active_tab(&mut screen, 3);
+    screen
+        .focus_pane_with_id(PaneId::Terminal(3), false, false, 1)
+        .expect("TEST");
+
+    screen.add_client(2, true).expect("TEST");
+    assert_eq!(
+        screen.active_tab_ids.get(&2),
+        Some(&0),
+        "pre-condition: web client lands on the first tab"
+    );
+    screen.go_to_tab(2, 2).expect("TEST");
+    screen
+        .focus_pane_with_id(PaneId::Terminal(2), false, false, 2)
+        .expect("TEST");
+    assert_eq!(
+        screen.active_tab_ids.get(&2),
+        Some(&1),
+        "pre-condition: web client moved to the second tab"
+    );
+    assert_eq!(
+        screen.get_active_pane_id(&2),
+        Some(PaneId::Terminal(2)),
+        "pre-condition: web client focused pane 2"
+    );
+
+    screen.remove_client(2).expect("TEST");
+    screen.add_client(3, true).expect("TEST");
+
+    assert_eq!(
+        screen.active_tab_ids.get(&3),
+        Some(&1),
+        "the reconnecting web client returns to its remembered tab"
+    );
+    assert_eq!(
+        screen.get_active_pane_id(&3),
+        Some(PaneId::Terminal(2)),
+        "the reconnecting web client returns to its remembered pane"
+    );
+}
+
+#[test]
+fn reconnecting_web_client_restores_its_pane_without_stealing_the_host_focus() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_non_mirrored_screen(size);
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    add_second_pane_to_active_tab(&mut screen, 3);
+    screen
+        .focus_pane_with_id(PaneId::Terminal(3), false, false, 1)
+        .expect("TEST");
+
+    screen.add_client(2, true).expect("TEST");
+    screen.go_to_tab(2, 2).expect("TEST");
+    screen
+        .focus_pane_with_id(PaneId::Terminal(2), false, false, 2)
+        .expect("TEST");
+    screen.remove_client(2).expect("TEST");
+    screen.add_client(3, true).expect("TEST");
+
+    assert_eq!(
+        screen.active_tab_ids.get(&1),
+        Some(&1),
+        "the host client stays on the second tab"
+    );
+    assert_eq!(
+        screen.get_active_pane_id(&1),
+        Some(PaneId::Terminal(3)),
+        "the host client keeps its own focus"
+    );
+    assert_eq!(
+        screen.active_tab_ids.get(&3),
+        Some(&1),
+        "the reconnecting web client returns to its remembered tab"
+    );
+    assert_eq!(
+        screen.get_active_pane_id(&3),
+        Some(PaneId::Terminal(2)),
+        "the reconnecting web client restores its remembered pane rather than first_active_pane_id"
+    );
+}
+
+#[test]
 fn attaching_web_client_hides_the_floating_surface_of_the_first_tab() {
     let size = Size {
         cols: 121,

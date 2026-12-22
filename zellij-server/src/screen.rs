@@ -2089,6 +2089,7 @@ pub(crate) struct Screen {
     active_tab_ids: BTreeMap<ClientId, usize>,
     client_sizes: HashMap<ClientId, Size>,
     global_last_active_tab_id: usize,
+    last_web_client_focus: Option<(usize, PaneId)>, // (tabs map key, focused pane)
     tab_history: BTreeMap<ClientId, Vec<usize>>,
     pane_history: BTreeMap<ClientId, Vec<PaneId>>,
     mode_info: BTreeMap<ClientId, ModeInfo>,
@@ -2465,6 +2466,7 @@ impl Screen {
             active_tab_ids: BTreeMap::new(),
             client_sizes: HashMap::new(),
             global_last_active_tab_id: 0,
+            last_web_client_focus: None,
             tabs: BTreeMap::new(),
             last_single_pane_tab_names: HashMap::new(),
             terminal_emulator_colors: Rc::new(RefCell::new(Palette::default())),
@@ -6894,7 +6896,20 @@ impl Screen {
             .min_by_key(|(_tab_index, tab)| tab.position)
             .map(|(tab_index, _tab)| *tab_index);
 
-        let tab_index = if let Some(first_tab_index) =
+        let remembered_focus = self
+            .last_web_client_focus
+            .filter(|_| attach_to_first_tab_on_tiled_surface)
+            .filter(|(tab_index, pane_id)| {
+                self.tabs
+                    .get(tab_index)
+                    .map(|tab| tab.has_pane_with_pid(pane_id))
+                    .unwrap_or(false)
+            });
+        let tab_index = if let Some((remembered_tab_index, _)) =
+            remembered_focus.filter(|_| attach_to_first_tab_on_tiled_surface)
+        {
+            remembered_tab_index
+        } else if let Some(first_tab_index) =
             first_tab_index.filter(|_| attach_to_first_tab_on_tiled_surface)
         {
             first_tab_index
@@ -6952,6 +6967,10 @@ impl Screen {
             .with_context(|| err_context(tab_index))?;
         if tab_was_empty {
             tab.visible(true).with_context(|| err_context(tab_index))?;
+        }
+        if let Some((_, remembered_pane_id)) = remembered_focus {
+            tab.focus_pane_with_id(remembered_pane_id, false, false, client_id)
+                .non_fatal();
         }
         if attach_to_first_tab_on_tiled_surface && tab.are_floating_panes_visible() {
             tab.hide_floating_panes();
@@ -7038,11 +7057,26 @@ impl Screen {
             }
         }
 
+        let departing_focus = {
+            let is_web =
+                self.connected_clients.borrow().get(&client_id).copied() == Some(true);
+            if is_web && !self.watcher_clients.contains_key(&client_id) {
+                self.active_tab_ids
+                    .get(&client_id)
+                    .copied()
+                    .zip(self.get_active_pane_id(&client_id))
+            } else {
+                None
+            }
+        };
         for tab in self.tabs.values_mut() {
             tab.remove_client(client_id);
             if tab.has_no_connected_clients() {
                 tab.visible(false).with_context(err_context)?;
             }
+        }
+        if departing_focus.is_some() {
+            self.last_web_client_focus = departing_focus;
         }
 
         let previously_active_tab_id = self.active_tab_ids.get(&client_id).copied();
